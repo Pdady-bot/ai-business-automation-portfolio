@@ -1,6 +1,6 @@
 import streamlit as st
 from storage import connect,DATA
-from leads import read_email,extract,draft,save,approve
+from leads import local_fit,read_email,extract,draft,save,approve
 
 st.set_page_config(page_title="Sales inquiries")
 from ai import setup,attempt
@@ -14,11 +14,18 @@ except (ValueError,UnicodeError) as e:st.error(str(e));st.stop()
 text=st.text_area("Incoming inquiry",message,height=140,key="inquiry_"+str(uploaded.file_id if uploaded else "sample"))
 fields=extract(text)
 if st.button("Extract and score with Groq",disabled=not ready):
-    result=attempt(qualify,text)
-    if result:st.session_state.scored=(text,result)
+    st.session_state.pop("proposal", None)
+    def fallback(message):
+        st.session_state.fit_source = "Local rules estimate"
+        return local_fit(message)
+    st.session_state.fit_source = "AI estimate"
+    st.session_state.pop("scored", None)
+    result = attempt(qualify, text, on_limit=fallback)
+    if result:
+        st.session_state.scored = (text, result)
 if st.session_state.get("scored",(None,))[0]==text:
     fields,score,reason=st.session_state.scored[1]
-    st.metric("Agency fit · AI estimate",f"{score}/100")
+    st.metric("Agency fit · " + st.session_state.get("fit_source", "AI estimate"),f"{score}/100")
     st.write(reason)
 st.subheader("Review extracted details")
 with st.form("review_fields"):
@@ -26,10 +33,15 @@ with st.form("review_fields"):
     use_ai=st.checkbox("Draft with Groq",value=ready,disabled=not ready)
     generate=st.form_submit_button("Prepare follow-up",type="primary")
 if generate:
-    try:st.session_state.proposal=(corrected,text,draft(corrected,use_ai))
-    except Exception:st.error("Draft generation failed. Check your Groq settings or use local drafting.")
+    st.session_state.pop("proposal", None)
+    def local_reply(fields, use_ai):
+        st.info("Prepared a local draft for review.")
+        return draft(fields)
+    reply = attempt(draft, corrected, use_ai, on_limit=local_reply)
+    if reply:
+        st.session_state.proposal = (corrected, text, reply)
 proposal=st.session_state.get("proposal")
-if proposal and proposal[1]==text:
+if proposal and proposal[1]==text and proposal[0]==corrected:
     fields,src,reply=proposal
     st.caption("Missing details · "+(", ".join(k for k,v in fields.items() if not v) or "None"))
     st.write(reply)
@@ -39,7 +51,7 @@ if proposal and proposal[1]==text:
                 added=save(db,fields,src,reply)
                 if added and st.session_state.get("scored",(None,))[0]==src:
                     with db:
-                        db.execute("INSERT OR REPLACE INTO lead_scores VALUES(?,?,?)",(fields["email"].lower().strip(),score,reason))
+                        db.execute("INSERT OR REPLACE INTO lead_scores VALUES(?,?,?)",(fields["email"].lower().strip(),score,st.session_state.get("fit_source","AI estimate")+" - "+reason))
             if added:st.success("Lead saved for review.")
             else:st.info("A lead already exists for this address. Its saved draft is preserved.")
         except ValueError as e:st.error(str(e))

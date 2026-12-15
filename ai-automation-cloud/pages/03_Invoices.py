@@ -4,7 +4,7 @@ import math
 import re
 import sqlite3
 import subprocess
-from PIL import Image
+from PIL import Image, ImageOps
 import time
 from urllib.error import HTTPError
 
@@ -16,30 +16,46 @@ from invoices import approve, export, extract, review_batch
 from storage import DATA, connect
 
 
+def parse_ocr(text):
+    labels = {"vendor": "Vendor", "ref": "Invoice", "po": "PO", "total": "Total USD"}
+    fields = {}
+    for key, label in labels.items():
+        pattern = r"^[ \t]*" + label + r"(?:[ \t]*[:：][ \t]*|[ \t]+)([^\r\n]+)$"
+        hits = re.findall(pattern, text, re.I | re.M)
+        if len(hits) != 1:
+            return None
+        fields[key] = hits[0].strip()
+    fields["po"] = re.sub(r"^P[O0]\s*[-–]\s*", "PO-", fields["po"], flags=re.I)
+    if (fields["vendor"] and re.fullmatch(r"[A-Za-z0-9-]+", fields["ref"])
+            and re.fullmatch(r"PO-[0-9]+", fields["po"])
+            and re.fullmatch(r"\$?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2}", fields["total"])):
+        return fields
+
+
 def local_ocr(raw):
-    """Only accept one complete set of labeled USD fields."""
     try:
         with Image.open(io.BytesIO(raw)) as image:
             if image.format not in ("JPEG", "PNG") or image.width * image.height > 12000000:
-                return None
+                return "Review", "Use a JPEG or PNG up to 12 megapixels."
+            gray = ImageOps.autocontrast(ImageOps.exif_transpose(image).convert("L"))
+            if max(gray.size) < 1200:
+                gray = gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            image.convert("RGB").save(buf, format="PNG")
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
-            input=buf.getvalue(), capture_output=True, timeout=12, check=True)
-        text = result.stdout.decode("utf-8")
-        for label in ("Vendor", "Invoice", "PO", "Total USD"):
-            if len(re.findall(r"^[ \t]*" + label + r"[ \t]*:[ \t]*\S", text, re.I | re.M)) != 1:
-                return None
-        fields = extract("invoice.txt", result.stdout)
-        if (all(fields.values())
-                and re.fullmatch(r"[A-Za-z0-9-]+", fields["ref"])
-                and re.fullmatch(r"PO-[0-9]+", fields["po"])
-                and re.fullmatch(r"\$?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2}", fields["total"])):
-            return fields
+            gray.save(buf, format="PNG")
+        for mode in ("6", "11"):
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", mode],
+                input=buf.getvalue(), capture_output=True, timeout=10, check=True)
+            fields = parse_ocr(result.stdout.decode("utf-8").replace("\r", ""))
+            if fields:
+                return "Local OCR", fields
+        return "Vision", "Local OCR could not verify all four invoice fields."
+    except FileNotFoundError:
+        return "Vision", "Tesseract is unavailable. Check packages.txt in the repository root."
+    except subprocess.TimeoutExpired:
+        return "Vision", "Local OCR timed out."
     except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
-        return None
-    return None
+        return "Vision", "Local OCR could not read the image. Check the file and OCR installation."
 
 
 def classify(name, raw):
@@ -47,8 +63,7 @@ def classify(name, raw):
     if len(raw) > 8_000_000 or not raw:
         return "Review", "Use a nonempty file up to 8 MB."
     if name.lower().endswith((".jpeg", ".jpg", ".png")):
-        fields = local_ocr(raw)
-        return ("Local OCR", fields) if fields else ("Vision", None)
+        return local_ocr(raw)
     try:
         if name.lower().endswith(".pdf"):
             pdf = PdfReader(io.BytesIO(raw))
@@ -139,6 +154,9 @@ if files:
     st.caption(" · ".join(f"{label}: {sum(item[3] == label for item in batch)}"
                            for label in ("Local", "Local OCR", "AI text", "Vision", "Review")))
 if pending:
+    for name, _, key, method, value in batch:
+        if method == "Vision" and key in pending and value:
+            st.caption(f"{name} · {value}")
     st.info("Groq receives text for unfamiliar layouts and images for scans or photos. Keep this tab open to resume.")
     wait = math.ceil(st.session_state.get("invoice_retry_at", 0) - time.time())
     if wait > 0:
@@ -163,10 +181,18 @@ for name, _, key, method, value in batch:
 complete = len(resolved) == len(batch)
 with connect() as db:
     rows = review_batch(db, resolved, lambda name, row: row)
+    for row in rows:
+        if row["issues"] != ["Duplicate"]:
+            continue
+        saved = db.execute(
+            "SELECT po,total FROM invoices WHERE vendor=? AND ref=? AND decision='Approved'",
+            (row["vendor"].strip().upper(), row["ref"].strip().upper())).fetchone()
+        if saved and tuple(saved) == (row["po"], row["total"]):
+            row["issues"] = ["Already approved"]
     a, b, c = st.columns(3)
     a.metric("Files processed", f"{len(rows)} / {len(batch)}")
     b.metric("Ready for approval", sum(not r["issues"] for r in rows) if complete else 0)
-    c.metric("Needs review", sum(bool(r["issues"]) for r in rows) + len(batch) - len(rows))
+    c.metric("Needs review", sum(bool(r["issues"]) and r["issues"] != ["Already approved"] for r in rows) + len(batch) - len(rows))
     if not complete:
         st.caption("Finish extraction or remove unreadable files before approval so duplicates can be checked across the batch.")
     for i, row in enumerate(rows):
@@ -175,7 +201,9 @@ with connect() as db:
             st.write({k: row[k] for k in ["vendor", "ref", "po", "total"]})
             if row["method"] == "Local OCR":
                 st.caption("Check the recognized fields against the image before approving.")
-            if row["issues"]:
+            if row["issues"] == ["Already approved"]:
+                st.success("Already in the approved ledger. No further action needed.")
+            elif row["issues"]:
                 st.write("Check the original document and resolve the discrepancy before approval.")
             elif st.button("Approve invoice", key=f"approve_{i}", disabled=not complete):
                 try:

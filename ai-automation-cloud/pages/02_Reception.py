@@ -13,8 +13,11 @@ st.title("Linden Studio · Reception")
 st.caption("One-hour consultations · Lagos time · Monday to Friday")
 audio=st.audio_input("Record an appointment request (optional)")
 if audio and st.button("Transcribe recording with Groq"):
-    try:st.session_state.request_text=transcribe(audio.getvalue())
-    except Exception:st.error("Transcription unavailable. Check your Groq settings or enter your request below.")
+    transcript = attempt(transcribe, audio.getvalue())
+    if transcript:
+        st.session_state.request_text = transcript
+    else:
+        st.info("You can type the appointment request below.")
 request=st.text_input("Appointment request",value="Could I book Friday afternoon?",key="request_text")
 if st.button("Interpret request"):
     try:
