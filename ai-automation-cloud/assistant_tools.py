@@ -39,7 +39,7 @@ def post(path, body, content_type):
             reason = "Check project and organization access for the deployed Groq key."
         else:
             reason = "The service denied this request without a recognized reason."
-        st.error("Groq request · HTTP 403. " + reason)
+        st.error("Groq request - HTTP 403. " + reason)
         st.stop()
 
 def compose(instruction, material):
@@ -56,3 +56,5 @@ def transcribe(wav):
     body = prefix.encode() + wav + f'\r\n--{boundary}--\r\n'.encode()
     return post("audio/transcriptions", body, "multipart/form-data; boundary=" + boundary)["text"]
 
+
+    
