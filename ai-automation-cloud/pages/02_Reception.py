@@ -4,34 +4,37 @@ from storage import connect
 from booking import available, business_date, interpret, reserve
 from assistant_tools import transcribe
 
-st.set_page_config(page_title="Studio reception")
+from studio_ui import banner, section, invoice_fields
 from ai import setup,ask,attempt,speech
 
 from datetime import date
 ready=setup()
-st.title("Linden Studio · Reception")
+banner(1)
+section(1, "Request a consultation")
 st.caption("One-hour consultations · Lagos time · Monday to Friday")
-audio=st.audio_input("Record an appointment request (optional)")
-if audio and st.button("Transcribe recording with Groq"):
-    transcript = attempt(transcribe, audio.getvalue())
-    if transcript:
-        st.session_state.request_text = transcript
-    else:
-        st.info("You can type the appointment request below.")
-request=st.text_input("Appointment request",value="Could I book Friday afternoon?",key="request_text")
-if st.button("Interpret request"):
-    try:
-        day,period=interpret(request)
-        if ready:
-            result=attempt(ask,"Interpret a studio appointment in Lagos. Return date as YYYY-MM-DD or empty if uncertain, period as Morning, Afternoon or Any. Use the next future occurrence for weekdays.",{"today":date.today().isoformat(),"request":request})
-            if result and result.get("date"):
-                day=date.fromisoformat(result["date"])
-                period=result.get("period","Any")
-                if period not in ["Morning","Afternoon","Any"]:period="Any"
-        if day:
-            st.session_state.reception_day=day;st.session_state.reception_period=period
-        else:st.info("Select a date below, or specify a weekday, tomorrow, or YYYY-MM-DD.")
-    except ValueError:st.error("That date is invalid.")
+with st.container(key="panel_request"):
+    audio=st.audio_input("Record an appointment request (optional)")
+    if audio and st.button("Transcribe recording with Groq"):
+        transcript = attempt(transcribe, audio.getvalue())
+        if transcript:
+            st.session_state.request_text = transcript
+        else:
+            st.info("You can type the appointment request below.")
+    request=st.text_input("Appointment request",value="Could I book Friday afternoon?",key="request_text")
+    if st.button("Interpret request", type="primary"):
+        try:
+            day,period=interpret(request)
+            if ready:
+                result=attempt(ask,"Interpret a studio appointment in Lagos. Return date as YYYY-MM-DD or empty if uncertain, period as Morning, Afternoon or Any. Use the next future occurrence for weekdays.",{"today":date.today().isoformat(),"request":request})
+                if result and result.get("date"):
+                    day=date.fromisoformat(result["date"])
+                    period=result.get("period","Any")
+                    if period not in ["Morning","Afternoon","Any"]:period="Any"
+            if day:
+                st.session_state.reception_day=day;st.session_state.reception_period=period
+            else:st.info("Select a date below, or specify a weekday, tomorrow, or YYYY-MM-DD.")
+        except ValueError:st.error("That date is invalid.")
+section(2, "Check availability")
 left,right=st.columns(2)
 day=left.date_input("Date",value=business_date(),key="reception_day")
 period=right.selectbox("Time of day",["Any","Morning","Afternoon"],key="reception_period")
@@ -39,8 +42,9 @@ with connect() as db:slots=available(db,day,period)
 if not slots:st.info("No openings for this selection. Try another weekday.")
 else:
     offer="I can offer "+ " or ".join(s[-5:] for s in slots[:2])+" on "+day.strftime("%A, %d %B")+". Which time works for you?"
-    st.write(offer)
+    st.info(offer)
     speech(offer)
+    section(3, "Appointment details")
     action=st.radio("Action",["Book","Reschedule"],horizontal=True)
     with st.form("confirm"):
         slot=st.selectbox("Available start time",slots,format_func=lambda s:s.replace("T"," · "))

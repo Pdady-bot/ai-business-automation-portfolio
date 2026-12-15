@@ -122,11 +122,11 @@ def process(batch, cache):
             return
 
 
-st.set_page_config(page_title="Invoice review", layout="wide")
+from studio_ui import banner, section, invoice_fields
 ready = setup()
-st.title("Meridian Supply · Invoice review")
-st.caption("USD purchase-order reconciliation")
-mode = st.radio("Invoice source", ["Sample batch", "Upload files"], horizontal=True)
+banner(2)
+section(1, "Invoice source")
+mode = st.radio("Invoice source", ["Sample batch", "Upload files"], horizontal=True, label_visibility="collapsed")
 if mode == "Sample batch":
     files = [(f.name, f.read_bytes()) for f in sorted((DATA / "invoices").glob("*.pdf"))]
 else:
@@ -189,6 +189,7 @@ with connect() as db:
             (row["vendor"].strip().upper(), row["ref"].strip().upper())).fetchone()
         if saved and tuple(saved) == (row["po"], row["total"]):
             row["issues"] = ["Already approved"]
+    section(2, "Batch review")
     a, b, c = st.columns(3)
     a.metric("Files processed", f"{len(rows)} / {len(batch)}")
     b.metric("Ready for approval", sum(not r["issues"] for r in rows) if complete else 0)
@@ -198,19 +199,24 @@ with connect() as db:
     for i, row in enumerate(rows):
         status = ", ".join(row["issues"]) or ("Matched" if complete else "Pending full batch")
         with st.expander(f"{row['file']} · {row['method']} · {status}", expanded=not row["issues"]):
-            st.write({k: row[k] for k in ["vendor", "ref", "po", "total"]})
+            invoice_fields(row)
             if row["method"] == "Local OCR":
                 st.caption("Check the recognized fields against the image before approving.")
             if row["issues"] == ["Already approved"]:
                 st.success("Already in the approved ledger. No further action needed.")
             elif row["issues"]:
                 st.write("Check the original document and resolve the discrepancy before approval.")
-            elif st.button("Approve invoice", key=f"approve_{i}", disabled=not complete):
+            elif st.button("Approve invoice", key=f"approve_{i}", type="primary", disabled=not complete):
                 try:
                     approve(db, row)
                     st.rerun()
                 except sqlite3.IntegrityError:
                     st.warning("Invoice already recorded.")
-    st.subheader("Approved ledger")
-    st.dataframe([dict(r) for r in db.execute("SELECT vendor,ref,po,total,decision FROM invoices ORDER BY id DESC")])
-    st.download_button("Download approved invoices · Excel", export(db), "approved-invoices.xlsx")
+    section(3, "Approved ledger")
+    ledger = [dict(r) for r in db.execute("SELECT vendor,ref,po,total,decision FROM invoices ORDER BY id DESC")]
+    if ledger:
+        st.dataframe(ledger, hide_index=True, use_container_width=True, column_config={
+            "vendor":"Supplier", "ref":"Invoice", "po":"Purchase order", "total":"Total USD", "decision":"Status"})
+        st.download_button("Download approved invoices · Excel", export(db), "approved-invoices.xlsx")
+    else:
+        st.caption("Approved invoices will appear here for export to Excel.")
