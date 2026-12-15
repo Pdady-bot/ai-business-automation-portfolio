@@ -15,7 +15,7 @@ except (ValueError,UnicodeError) as e:st.error(str(e));st.stop()
 text=st.text_area("Incoming inquiry",message,height=140,key="inquiry_"+str(uploaded.file_id if uploaded else "sample"))
 fields=extract(text)
 if st.button("Extract and score with Groq",disabled=not ready):
-    st.session_state.pop("proposal", None)
+    st.session_state.pop("proposal_v2", None)
     def fallback(message):
         st.session_state.fit_source = "Local rules estimate"
         return local_fit(message)
@@ -41,14 +41,26 @@ with st.form("review_fields"):
     use_ai=st.checkbox("Draft with Groq",value=ready,disabled=not ready)
     generate=st.form_submit_button("Prepare follow-up",type="primary")
 if generate:
-    st.session_state.pop("proposal", None)
+    st.session_state.pop("proposal_v2", None)
     def local_reply(fields, use_ai):
         st.info("Prepared a local draft for review.")
         return draft(fields)
-    reply = attempt(draft, corrected, use_ai, on_limit=local_reply)
+    budget = corrected["budget"].strip().casefold()
+    if budget in {"no budget stated for paid work", "no budget", "no budget yet", "free", "$0", "0"} or (no_budget and not budget):
+        # Use the reviewed budget status directly, even with an older draft helper.
+        topic = "your chatbot idea" if "chatbot" in corrected["need"].lower() else "your project"
+        timing = " next year" if corrected["timing"].strip().lower() == "next year" else ""
+        reply = (
+            f"Hello,\n\nThanks for sharing {topic}. I understand you don't have a budget "
+            f"for paid work right now. If you revisit the idea{timing}, feel free to tell us "
+            "what you'd like to automate.\n\nBest regards,\nFieldwork Studio"
+        )
+        st.info("Prepared a local reply for an enquiry without a budget.")
+    else:
+        reply = attempt(draft, corrected, use_ai, on_limit=local_reply)
     if reply:
-        st.session_state.proposal = (corrected, text, reply)
-proposal=st.session_state.get("proposal")
+        st.session_state.proposal_v2 = (corrected, text, reply)
+proposal=st.session_state.get("proposal_v2")
 if proposal and proposal[1]==text and proposal[0]==corrected:
     fields,src,reply=proposal
     st.caption("Missing details · "+(", ".join(k for k,v in fields.items() if not v and not (k == "company" and no_business)) or "None"))
