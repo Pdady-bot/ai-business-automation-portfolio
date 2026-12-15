@@ -36,12 +36,21 @@ def ask(task, data, images=()):
         raise ValueError("Expected a JSON object.")
     return result
 
-def attempt(fn,*args):
+def attempt(fn,*args,on_limit=None):
     try:
         with st.spinner("Processing…"):
             return fn(*args)
     except HTTPError as e:
-        st.error(f"Service returned HTTP {e.code}. Check credentials, model access and rate limits.")
+        if e.code == 429:
+            delay = str((e.headers or {}).get("Retry-After", "")).strip()
+            hint = f"Try again in {delay} seconds." if delay.isdigit() else "Please try again later."
+            st.warning("Groq has reached a usage limit. " + hint)
+            if on_limit:
+                return on_limit(*args)
+        elif e.code == 401:
+            st.error("Groq rejected the API key. Check Streamlit Secrets.")
+        else:
+            st.error(f"Groq could not complete this request (HTTP {e.code}).")
     except Exception as e:
         st.error(f"Could not complete this step ({type(e).__name__}). Check the input and connection, then retry.")
     return None
