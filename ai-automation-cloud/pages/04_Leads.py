@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 from storage import connect,DATA
 from leads import local_fit,read_email,extract,draft,save,approve
@@ -27,6 +28,13 @@ if st.session_state.get("scored",(None,))[0]==text:
     fields,score,reason=st.session_state.scored[1]
     st.metric("Agency fit · " + st.session_state.get("fit_source", "AI estimate"),f"{score}/100")
     st.write(reason)
+# Retain explicit negatives even if the model returns empty strings.
+source = text.replace(chr(8217), "'")
+no_business = re.search(r"\b(?:no business|(?:don't|do not) have (?:a )?(?:business|company))\b", source, re.I)
+no_budget = re.search(r"\b(?:no budget|(?:don't|do not) have (?:a business or )?(?:a )?budget|without a budget)\b", source, re.I)
+fields = fields.copy()
+if no_budget and not fields["budget"]:
+    fields["budget"] = "No budget stated for paid work"
 st.subheader("Review extracted details")
 with st.form("review_fields"):
     corrected={k:st.text_input(k.title(),v,key=k+str(hash((text,v)))) for k,v in fields.items()}
@@ -43,7 +51,7 @@ if generate:
 proposal=st.session_state.get("proposal")
 if proposal and proposal[1]==text and proposal[0]==corrected:
     fields,src,reply=proposal
-    st.caption("Missing details · "+(", ".join(k for k,v in fields.items() if not v) or "None"))
+    st.caption("Missing details · "+(", ".join(k for k,v in fields.items() if not v and not (k == "company" and no_business)) or "None"))
     st.write(reply)
     if st.button("Save lead and draft"):
         try:
