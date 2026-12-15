@@ -3,6 +3,8 @@ import io
 import math
 import re
 import sqlite3
+import subprocess
+from PIL import Image
 import time
 from urllib.error import HTTPError
 
@@ -14,12 +16,39 @@ from invoices import approve, export, extract, review_batch
 from storage import DATA, connect
 
 
+def local_ocr(raw):
+    """Only accept one complete set of labeled USD fields."""
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format not in ("JPEG", "PNG") or image.width * image.height > 12000000:
+                return None
+            buf = io.BytesIO()
+            image.convert("RGB").save(buf, format="PNG")
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+            input=buf.getvalue(), capture_output=True, timeout=12, check=True)
+        text = result.stdout.decode("utf-8")
+        for label in ("Vendor", "Invoice", "PO", "Total USD"):
+            if len(re.findall(r"^[ \t]*" + label + r"[ \t]*:[ \t]*\S", text, re.I | re.M)) != 1:
+                return None
+        fields = extract("invoice.txt", result.stdout)
+        if (all(fields.values())
+                and re.fullmatch(r"[A-Za-z0-9-]+", fields["ref"])
+                and re.fullmatch(r"PO-[0-9]+", fields["po"])
+                and re.fullmatch(r"\$?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]{2}", fields["total"])):
+            return fields
+    except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
+        return None
+    return None
+
+
 def classify(name, raw):
     """Read labeled invoices locally. Keep mismatches for reconciliation."""
     if len(raw) > 8_000_000 or not raw:
         return "Review", "Use a nonempty file up to 8 MB."
     if name.lower().endswith((".jpeg", ".jpg", ".png")):
-        return "Vision", None
+        fields = local_ocr(raw)
+        return ("Local OCR", fields) if fields else ("Vision", None)
     try:
         if name.lower().endswith(".pdf"):
             pdf = PdfReader(io.BytesIO(raw))
@@ -91,18 +120,24 @@ else:
     files = [(f.name, f.getvalue()) for f in uploaded]
 
 cache = st.session_state.setdefault("hybrid_results", {})
+routes = st.session_state.setdefault("image_routes", {})
 batch = []
 for name, raw in files:
     key = (name.lower().split(".")[-1], hashlib.sha256(raw).digest())
-    method, value = classify(name, raw)
-    if method == "Local":
+    if key[0] in ("png", "jpg", "jpeg"):
+        if key not in routes:
+            routes[key] = classify(name, raw)
+        method, value = routes[key]
+    else:
+        method, value = classify(name, raw)
+    if method in ("Local", "Local OCR"):
         cache[key] = value
     batch.append((name, raw, key, method, value))
 
 pending = {key for _, _, key, method, _ in batch if key not in cache and method != "Review"}
 if files:
     st.caption(" · ".join(f"{label}: {sum(item[3] == label for item in batch)}"
-                           for label in ("Local", "AI text", "Vision", "Review")))
+                           for label in ("Local", "Local OCR", "AI text", "Vision", "Review")))
 if pending:
     st.info("Groq receives text for unfamiliar layouts and images for scans or photos. Keep this tab open to resume.")
     wait = math.ceil(st.session_state.get("invoice_retry_at", 0) - time.time())
@@ -111,9 +146,11 @@ if pending:
     if st.button(f"Process remaining files with Groq ({len(pending)})", disabled=not ready):
         if wait <= 0:
             process(batch, cache)
+            if all(key in cache for key in pending):
+                st.rerun()
     if not ready:
         st.warning("Groq credentials are required for the remaining files.")
-elif files and all(item[3] == "Local" for item in batch):
+elif files and all(item[3] in ("Local", "Local OCR") for item in batch):
     st.success("All files read locally. Zero Groq requests.")
 
 # Preserve each uploaded copy for duplicate checks, even when extraction was shared.
@@ -136,6 +173,8 @@ with connect() as db:
         status = ", ".join(row["issues"]) or ("Matched" if complete else "Pending full batch")
         with st.expander(f"{row['file']} · {row['method']} · {status}", expanded=not row["issues"]):
             st.write({k: row[k] for k in ["vendor", "ref", "po", "total"]})
+            if row["method"] == "Local OCR":
+                st.caption("Check the recognized fields against the image before approving.")
             if row["issues"]:
                 st.write("Check the original document and resolve the discrepancy before approval.")
             elif st.button("Approve invoice", key=f"approve_{i}", disabled=not complete):
@@ -147,4 +186,3 @@ with connect() as db:
     st.subheader("Approved ledger")
     st.dataframe([dict(r) for r in db.execute("SELECT vendor,ref,po,total,decision FROM invoices ORDER BY id DESC")])
     st.download_button("Download approved invoices · Excel", export(db), "approved-invoices.xlsx")
-
