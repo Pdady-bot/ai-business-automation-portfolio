@@ -16,7 +16,6 @@ def setup():
                 os.environ[name] = st.secrets[name]
     except FileNotFoundError:
         pass
-    st.sidebar.caption("Demo session · use fictional information only. AI features send inputs to Groq.")
     return bool(os.getenv("GROQ_API_KEY"))
 
 def ask(task, data, images=()):
@@ -86,6 +85,6 @@ def invoice_ai(name,raw):
 def speech(text):
     import streamlit.components.v1 as components
     safe=json.dumps(text).replace("<","\\u003c")
-    components.html(f"""<button style="padding:10px;border-radius:8px;cursor:pointer" onclick="speak()">▶ Listen to receptionist</button>
+    components.html(f"""<button style="padding:10px 16px;color:#e6e2ff;background:#282442;border:1px solid #635992;border-radius:10px;font:600 14px system-ui;cursor:pointer" onclick="speak()">▶ Listen to receptionist</button>
     <script>function speak(){{speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance({safe}));}}</script>""",height=52)
 
